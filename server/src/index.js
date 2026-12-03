@@ -10,7 +10,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import { Room, isValidCode, isValidId, newCode, validSettings } from './room.js';
 
-const IDLE_MS = 24 * 60 * 60 * 1000;      // a table nobody is connected to is deleted after a day
 const MAX_MESSAGE = 2048;
 const MAX_MESSAGES = 100, MESSAGE_WINDOW_MS = 10000;  // per connection: far more than anyone can click
 
@@ -108,7 +107,7 @@ export class RoomObject extends DurableObject {
     if (JSON.stringify(next) === JSON.stringify(this.data)) return;   // nothing changed: no write
     this.data = next;
     await this.ctx.storage.put('room', this.data);
-    const wake = room.nextWake(IDLE_MS);
+    const wake = room.nextWake();
     if (wake) await this.ctx.storage.setAlarm(wake);
     else await this.ctx.storage.deleteAlarm();
   }
@@ -187,7 +186,12 @@ export class RoomObject extends DurableObject {
     if (!room) return;
     const now = Date.now();
     room.tick(now);
-    if (!room.connected.length && !room.data.botAt && now >= room.data.touchedAt + IDLE_MS) {
+    if (room.closed) {
+      // nobody has played for 30 minutes: say goodbye, hang up, and delete the table
+      for (const { to, msg } of room.outbox) {
+        for (const ws of this.socketsOf(to)) { try { ws.send(JSON.stringify(msg)); } catch { /* gone */ } }
+      }
+      for (const ws of this.ctx.getWebSockets()) { try { ws.close(4001, 'table closed'); } catch { /* gone */ } }
       await this.ctx.storage.deleteAll();
       this.data = null;
       return;

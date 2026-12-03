@@ -37,6 +37,10 @@ this repository (see [Install the extension](#install-the-extension)).
   Salami**.
 - Each player only ever sees their own cards. The server deals and keeps every hand, so
   nobody can peek, not even with the browser's developer tools.
+- **Each turn has a 30-second clock**, shown as a ring around the player's picture (red for the
+  last 10 seconds) and as "…s left". If it runs out, a safe move is made for that player: they play
+  on without calling Salami, or a card is thrown for them and they draw from the deck. A showdown
+  is never called for anyone.
 - **Race to 100:** after each round the host presses **Continue to next round** (everyone else
   sees "Waiting for … to deal the next round").
 - **After the game:** the host can press **Play again at this table** to take everyone back to
@@ -52,8 +56,8 @@ this repository (see [Install the extension](#install-the-extension)).
   your table automatically and catches you up. If you're gone for more than about 10 seconds,
   a bot plays your turns until you're back (the others see "away · a bot plays for them").
 - If the host leaves, the next player at the table becomes the host.
-- A table nobody is connected to is deleted after a day. A code that no longer works means
-  the table has expired: create a new one.
+- A table where nobody has made a move for 30 minutes closes, and everyone goes back to the New
+  game menu. A code that no longer works means the table has closed: create a new one.
 
 ## Rules
 
@@ -128,7 +132,7 @@ The GUI needs tkinter. On macOS with Homebrew Python: `brew install python-tk@3.
 same rules and bots, plus a real-looking deck (Byron Knoll's public-domain card art, see
 `extension/cards/CREDITS.txt`), a navy/burgundy/gold table, animations and sounds. It opens
 as a pop-up from the toolbar (like a wallet extension). Chrome closes pop-ups when you click
-away, so the game saves itself and resumes where you left off. **Open in side panel** moves
+away, so the game saves itself and resumes where you left off (a game against bots that nobody touches for 30 minutes ends, and the New game menu shows instead). **Open in side panel** moves
 the game into Chrome's side panel (a tall layout), which stays open while you browse. Brave
 doesn't show extension side panels, so there the button reads **Open in a window** and opens a
 big Dhumbal window instead (about 1280 wide, with the full table; also used if the side panel ever fails). The pop-up, panel and

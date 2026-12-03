@@ -196,3 +196,4 @@ input[type="text"]:focus { outline: 2px solid var(--gold); outline-offset: 1px; 
 #join-panel { padding-top: 12px; }
 #join-panel[hidden], #rules-box[hidden] { display: none; }
 #online-fields:not([hidden]) + .error + #rules-box { padding-top: 6px; }
+.error.note { color: var(--gold); }

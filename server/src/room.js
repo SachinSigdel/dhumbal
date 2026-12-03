@@ -8,7 +8,8 @@
 // not see (other hands, the deck) are replaced by placeholders.
 
 import {
-  CALL_LIMITS, GameError, MAX_PLAYERS, MIN_PLAYERS, Match, OPENING, PICK, QUICK, RACE, loadMatch, saveMatch,
+  CALL_LIMITS, GameError, MAX_PLAYERS, MIN_PLAYERS, Match, OPENING, PICK, QUICK, RACE, THROW, chooseBotThrow,
+  loadMatch, saveMatch,
 } from '../../extension/js/game.js';
 
 export const ROOM_VERSION = 1;
@@ -23,6 +24,11 @@ export const BOT_DELAY_AFTER_DEAL_MS = 6000;
 // a dropped connection usually comes straight back (the extension reconnects in half a second):
 // only after this long is someone treated as away (lobby seat freed, host handed on, bot plays)
 export const GRACE_MS = 10000;
+// each player has this long for their turn (or their Salami decision); then a move is made for them
+export const TURN_MS = 30000;
+const TURN_START_AFTER_MOVE_MS = 1500, TURN_START_AFTER_DEAL_MS = 6000;   // the clients animate first
+// a table where nobody has made a move for this long is closed
+export const INACTIVE_MS = 30 * 60 * 1000;
 const MESSAGE_TYPES = new Set(['start', 'next', 'again', 'leave', 'throw', 'pick', 'call', 'pass', 'ping']);
 
 /** Shuffles with the platform's cryptographic randomness, so the deck can't be predicted
@@ -99,13 +105,16 @@ export class Room {
       if (this.match.game) this.match.game.rng = rng;
     }
     this.outbox = [];      // [{ to: memberId, msg }]
+    this.closed = false;   // set when the table closes for inactivity (the Durable Object then deletes it)
+    data.activeAt ??= data.touchedAt ?? data.createdAt;   // (tables saved before the timers existed)
+    data.turnAt ??= null;
     this.now = () => Date.now();   // tests replace the clock
   }
 
   static create(code, settings, host, now = Date.now()) {
     const room = new Room({
       v: ROOM_VERSION, code, settings, hostId: host.id, status: 'lobby', members: [],
-      match: null, botAt: null, settleAt: null, createdAt: now, touchedAt: now,
+      match: null, botAt: null, settleAt: null, turnAt: null, createdAt: now, touchedAt: now, activeAt: now,
     });
     room.join(host.id, host.name);
     room.members[0].awaySince = now;    // the host's connection is on its way: don't hand the table to whoever lands first
@@ -152,8 +161,11 @@ export class Room {
     const host = this.member(this.data.hostId);
     if (!host || !this.present(host)) this.data.hostId = id;
     this.broadcastRoom();
-    if (this.match) this.send(id, { type: 'sync', view: this.viewFor(id) });
     this.scheduleBot(now, BOT_DELAY_MS);
+    // back for their own turn after a bot was about to play it: their clock starts again
+    const game = this.match?.game;
+    if (game && !game.over && game.currentPlayer === m.seat && !this.data.turnAt) this.scheduleTurn(now, 0);
+    if (this.match) this.send(id, { type: 'sync', view: this.viewFor(id), timer: this.timerLeft(now) });
   }
 
   /** Their connection closed: give them GRACE_MS to come back before anything changes. */
@@ -241,7 +253,9 @@ export class Room {
       if (event.pick && !event.pick.fromFloor && !mine && event.pick.card !== null) {
         ev = { ...event, pick: { ...event.pick, card: null, hidden: true } };   // a card drawn from the deck is secret
       }
-      this.send(m.id, { type: 'event', event: renameDeep(ev, this.nameMap(m.id)), view: this.viewFor(m.id) });
+      this.send(m.id, {
+        type: 'event', event: renameDeep(ev, this.nameMap(m.id)), view: this.viewFor(m.id), timer: this.timerLeft(),
+      });
     }
   }
 
@@ -251,6 +265,7 @@ export class Room {
     if (!m || !msg || typeof msg !== 'object') return;
     if (!MESSAGE_TYPES.has(msg.type)) return this.error(id, 'Unknown message.');   // (changes nothing to save)
     this.data.touchedAt = now;
+    if (msg.type !== 'ping' && msg.type !== 'leave') this.data.activeAt = now;   // someone is playing
     try {
       switch (msg.type) {
         case 'start': return this.start(id, now);
@@ -284,8 +299,9 @@ export class Room {
 
   deal(now) {
     this.match.newRound();
-    this.emit({ kind: 'deal' });
     this.scheduleBot(now, BOT_DELAY_AFTER_DEAL_MS);
+    this.scheduleTurn(now, TURN_START_AFTER_DEAL_MS);
+    this.emit({ kind: 'deal' });
   }
 
   /** Race: the host deals the next round once everyone has seen the result. */
@@ -302,7 +318,7 @@ export class Room {
     if (!this.match?.over) return this.error(id, 'The game is still being played.');
     this.match = null;
     this.data.status = 'lobby';
-    this.data.botAt = null;
+    this.data.botAt = this.data.turnAt = null;
     this.data.members = this.members.filter((x) => !x.left);
     this.members.forEach((x) => { x.seat = null; });
     for (const x of this.members) this.send(x.id, { type: 'sync', view: null });
@@ -314,24 +330,74 @@ export class Room {
     if (!game || game.over) return this.error(member.id, 'There is no round being played.');
     const seat = member.seat;
     if (game.currentPlayer !== seat) return this.error(member.id, "It isn't your turn.");
+    let event;
     if (msg.type === 'throw') {
       if (typeof msg.card !== 'string') return this.error(member.id, 'Which card?');
       const joker = typeof msg.joker === 'string' ? msg.joker : null;
       const thrown = game.throw(seat, msg.card, { alone: !!msg.alone, joker });
-      this.emit({ kind: 'throw', actor: seat, thrown });
+      event = { kind: 'throw', actor: seat, thrown };      // still their turn: their clock keeps running
     } else if (msg.type === 'pick') {
       const pick = game.pick(seat, !!msg.fromFloor, typeof msg.card === 'string' ? msg.card : null);
       if (pick.roundOver) this.match.finishRound();
-      this.emit({ kind: 'pick', actor: seat, pick });
+      event = { kind: 'pick', actor: seat, pick };
     } else if (msg.type === 'call') {
       game.call(seat);
       this.match.finishRound();
-      this.emit({ kind: 'call', actor: seat });
+      event = { kind: 'call', actor: seat };
     } else if (msg.type === 'pass') {
       game.passOpening(seat);
-      this.emit({ kind: 'pass', actor: seat });
+      event = { kind: 'pass', actor: seat };
     }
+    if (msg.type !== 'throw') this.scheduleTurn(now, TURN_START_AFTER_MOVE_MS);
     this.scheduleBot(now, BOT_DELAY_MS);
+    this.emit(event);
+  }
+
+  // ---------- the turn timer ----------
+  /** Start the clock for whoever's turn it is now (people only: away players get a bot). */
+  scheduleTurn(now, startIn) {
+    const game = this.match?.game;
+    const member = game && !game.over ? this.memberBySeat(game.currentPlayer) : null;
+    this.data.turnAt = member && this.present(member) ? now + startIn + TURN_MS : null;
+  }
+
+  /** Milliseconds left on the current turn's clock, or null. */
+  timerLeft(now = this.now()) {
+    return this.data.turnAt ? Math.max(0, this.data.turnAt - now) : null;
+  }
+
+  /** Time's up: make a safe move for them (pass on Salami, or throw and draw; never a showdown). */
+  timeUp(now) {
+    this.data.turnAt = null;
+    const game = this.match?.game;
+    if (!game || game.over) return;
+    const seat = game.currentPlayer, member = this.memberBySeat(seat);
+    if (!member || !this.present(member)) return;          // they're away: the bot has it
+    let event;
+    if (game.phase === OPENING) {
+      game.passOpening(seat);
+      event = { kind: 'pass', actor: seat, timedOut: true };
+    } else if (game.phase === THROW) {
+      const choice = chooseBotThrow(game.hands[seat], game.floorUnlocked.has(seat));
+      const thrown = game.throw(seat, choice.card, { alone: choice.alone, joker: choice.joker });
+      const pick = game.botPick(seat, thrown);
+      event = { kind: 'turn', actor: seat, passed: false, thrown, pick, showdown: false, timedOut: true };
+    } else if (game.phase === PICK) {
+      event = { kind: 'pick', actor: seat, pick: game.botPick(seat), timedOut: true };
+    }
+    if (game.over) this.match.finishRound();
+    this.scheduleTurn(now, TURN_START_AFTER_MOVE_MS);
+    this.scheduleBot(now, BOT_DELAY_MS);
+    this.emit(event);
+  }
+
+  /** Nobody has made a move for INACTIVE_MS: tell everyone the table is closing. */
+  close() {
+    this.closed = true;
+    this.data.botAt = this.data.turnAt = this.data.settleAt = null;
+    for (const m of this.members) {
+      this.send(m.id, { type: 'closed', message: 'This table closed after 30 minutes without anyone playing.' });
+    }
   }
 
   // ---------- stand-in bots for people who are away ----------
@@ -347,10 +413,13 @@ export class Room {
     this.data.botAt = this.botSeat() ? now + delay : null;
   }
 
-  /** The Durable Object's alarm: settle anyone whose grace ran out, then a bot's move if due. */
+  /** The Durable Object's alarm: close an inactive table; settle anyone whose grace ran out;
+   *  then a bot's move or a timed-out turn, if due. */
   tick(now = this.now()) {
+    if (now >= this.data.activeAt + INACTIVE_MS) { this.close(); return; }
     if (this.data.settleAt && now >= this.data.settleAt) this.settle(now);
     if (this.data.botAt && now >= this.data.botAt) this.botStep(now);
+    if (this.data.turnAt && now >= this.data.turnAt) this.timeUp(now);
   }
 
   /** A stand-in bot's move. */
@@ -362,25 +431,26 @@ export class Room {
     if (game.phase === PICK) {             // they threw, then dropped out: finish their turn
       const pick = game.botPick(seat);
       if (pick.roundOver) this.match.finishRound();
-      this.emit({ kind: 'pick', actor: seat, pick });
+      this.scheduleTurn(now, TURN_START_AFTER_MOVE_MS);
       this.scheduleBot(now, BOT_DELAY_MS);
+      this.emit({ kind: 'pick', actor: seat, pick });
       return;
     }
     const turn = game.botTurn();
     if (game.over) this.match.finishRound();
+    this.scheduleTurn(now, TURN_START_AFTER_MOVE_MS);
+    this.scheduleBot(now, BOT_DELAY_MS);
     this.emit({
       kind: 'turn', actor: seat, passed: turn.passed, thrown: turn.thrown,
       pick: turn.pick, showdown: !!turn.showdown,
     });
-    this.scheduleBot(now, BOT_DELAY_MS);
   }
 
-  /** When the Durable Object should wake up next (a bot's move, or tidying up an idle room). */
-  nextWake(idleMs) {
-    const due = [this.data.botAt, this.data.settleAt].filter((t) => t);
-    if (due.length) return Math.min(...due);
-    if (!this.connected.length) return this.data.touchedAt + idleMs;
-    return null;
+  /** When the Durable Object should wake up next: a bot's move, a turn running out, a grace
+   *  period ending, or closing the table for inactivity. */
+  nextWake() {
+    const due = [this.data.botAt, this.data.settleAt, this.data.turnAt, this.data.activeAt + INACTIVE_MS].filter((t) => t);
+    return Math.min(...due);
   }
 }
 

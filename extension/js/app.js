@@ -55,7 +55,10 @@ const u = (n) => n * U;
 
 const SHUFFLE_MS = 1800, DEAL_MS = 420, DEAL_GAP_MS = 120, MOVE_MS = 560, MOVE_GAP_MS = 110;
 const BOT_THINK_MS = 800, TOAST_MS = 2000, TOAST_FADE_MS = 650, FADE_IN_MS = 180;
-const STATUS_MS = 4500;          // the instruction line fades away after this long unchanged
+const STATUS_MS = 4500;
+const IDLE_END_MS = 30 * 60 * 1000;   // a game against bots nobody touches for this long ends
+const TURN_SECONDS = 30;              // online: the time each player has for their turn (the server keeps it)
+const IDLE_NOTICE = 'Your last game ended after 30 minutes without a move.';          // the instruction line fades away after this long unchanged
 
 const FONT = '"Avenir Next", Avenir, "Helvetica Neue", Helvetica, Arial, sans-serif';
 const CARD_FONT = 'Helvetica, Arial, sans-serif';
@@ -143,6 +146,9 @@ class App {
     this.netQueue = [];
     this.netBusy = false;        // animating an event from the server
     this.netWaiting = false;     // sent a move, waiting for the server to confirm it
+    this.turnDeadline = null;    // online: when the current player's 30 s run out (Date.now() time)
+    this.warned = null;          // the deadline we already chimed a 10-second warning for
+    this.humanAt = Date.now();   // your last move against the bots (for the 30-minute idle end)
 
     this.fit();
     window.addEventListener('resize', () => this.fit());
@@ -171,14 +177,16 @@ class App {
     this.isBrave = false;
     globalThis.navigator?.brave?.isBrave?.().then((yes) => { this.isBrave = !!yes; this.requestRender(); }).catch(() => {});
     if (store.get('online', null)?.code) this.resumeOnline();
-    else if (!this.resume()) this.setup.open();
+    else if (!this.resume()) this.setup.open(null, this.expired ? IDLE_NOTICE : null);
     this.requestRender();
+    // the turn countdown redraws a few times a second; idle games against bots end after 30 minutes
+    setInterval(() => this.clockTick(), 250);
   }
 
   // ---------- save and resume: the toolbar popup is destroyed whenever it closes ----------
   save() {
     if (!this.match || this.online) return;     // an online game lives on the server
-    store.set('game', { match: saveMatch(this.match), autoFinished: this.autoFinished });
+    store.set('game', { match: saveMatch(this.match), autoFinished: this.autoFinished, humanAt: this.humanAt });
   }
 
   /** `paused`: load it without letting the bots move (it's waiting behind the New game dialog). */
@@ -193,6 +201,14 @@ class App {
     // an online game's copy (masked cards like "?p1.0") can't be played against bots: drop it
     const cards = [...match.game.deck, ...match.game.floor, ...Object.values(match.game.hands).flat()];
     if (cards.some((c) => typeof c !== 'string' || c.startsWith('?'))) { store.set('game', null); return false; }
+    // untouched for 30 minutes (e.g. the pop-up was closed and forgotten): that game is over
+    this.expired = false;
+    if (saved.humanAt && Date.now() - saved.humanAt > IDLE_END_MS) {
+      store.set('game', null);
+      this.expired = true;
+      return false;
+    }
+    this.humanAt = saved.humanAt ?? Date.now();
     this.match = match;
     this.game = match.game;
     this.autoFinished = saved.autoFinished ?? null;
@@ -302,7 +318,7 @@ class App {
     this.leaveLocal();
     this.online = new OnlineClient(store, {
       onMessage: (msg) => this.onNet(msg),
-      onFatal: (message) => this.onlineEnded(message),
+      onFatal: (message, closed) => this.onlineEnded(message, closed),
       onStatus: (status) => {
         if (status === 'reconnecting') this.toast('Connection lost: reconnecting… (a bot plays for you meanwhile)');
         this.requestRender();
@@ -352,15 +368,17 @@ class App {
   }
 
   /** The table is gone (left, expired, or refused): back to the New game dialog. */
-  onlineEnded(message) {
+  /** `closed`: the table closed for inactivity (an announcement, not an error). */
+  onlineEnded(message, closed = false) {
     this.online?.forget();
     this.online = null;
     this.room = null;
     this.match = this.game = null;     // the online game must never be saved as a game against bots
     this.leaveLocal();
     this.lobby.close();
+    this.turnDeadline = null;
     this.resume(true, true);           // your game against bots waits behind the dialog (Cancel returns to it)
-    this.setup.open(message);          // back to the home screen
+    if (closed) this.setup.open(null, message); else this.setup.open(message);   // back to the home screen
     this.requestRender();
   }
 
@@ -376,6 +394,7 @@ class App {
       this.pumpNet();
     } else if (msg.type === 'sync') {
       this.syncNet(msg.view);
+      this.turnDeadline = msg.deadline ?? null;
     } else if (msg.type === 'error') {
       this.netWaiting = false;
       this.toast(msg.message);
@@ -413,6 +432,7 @@ class App {
       this.pumpNet();
     };
     try {
+      this.turnDeadline = msg.deadline ?? null;    // the clock for whoever's turn it is after this move
       this.applyNet(msg.event, loadMatch(msg.view), next);
     } catch (e) {
       // something unexpected: show the server's state as it is and carry on
@@ -468,9 +488,11 @@ class App {
     };
     const took = (pick) => (pick.fromFloor ? `took ${cardText(pick.card)} from the floor` : 'drew from the deck');
 
+    const late = !!ev.timedOut;
     switch (ev.kind) {
       case 'pass':
-        if (!mine) this.toast(`${name} didn't call Salami`);
+        if (late) this.toast(mine ? "Time's up: you played on without calling Salami" : `${name} ran out of time and played on`);
+        else if (!mine) this.toast(`${name} didn't call Salami`);
         finish();
         break;
       case 'call':
@@ -480,12 +502,16 @@ class App {
         throwThen(() => { if (mine) this.requestRender(); else this.scheduleBots(); done(); });
         break;
       case 'pick':
-        pickThen(() => finish(mine ? '' : `${name} ${took(ev.pick)}`));
+        pickThen(() => finish(late ? (mine ? `Time's up: you ${took(ev.pick)}` : `${name} ran out of time and ${took(ev.pick)}`)
+          : mine ? '' : `${name} ${took(ev.pick)}`));
         break;
       case 'turn':          // a stand-in bot's whole turn, for someone who is away
         if (ev.passed || (ev.showdown && !ev.thrown)) { finish(); break; }
         throwThen(() => pickThen(() => finish(
-          ev.pick.card === null && !ev.pick.hidden ? '' : `${name} threw ${describe(ev.thrown)} and ${took(ev.pick)}`)));
+          ev.pick.card === null && !ev.pick.hidden ? '' : late && mine
+            ? `Time's up: a card was played for you (${describe(ev.thrown)}) and you ${took(ev.pick)}`
+            : late ? `${name} ran out of time: ${describe(ev.thrown)} ${ev.thrown.length > 1 ? 'were' : 'was'} played for them`
+              : `${name} threw ${describe(ev.thrown)} and ${took(ev.pick)}`)));
         break;
       default:
         done();
@@ -510,7 +536,44 @@ class App {
   }
 
   // ---------- game setup ----------
+  /** You did something in a game against bots: the 30-minute idle clock starts again. */
+  active() { this.humanAt = Date.now(); }
+
+  /** Four times a second: the online turn clock, and the idle end for games against bots. */
+  clockTick() {
+    const left = this.turnLeft();
+    if (left !== null) {
+      // a gentle chime when your own clock is down to 10 seconds
+      if (left <= 10 && this.myTurn() && this.warned !== this.turnDeadline) { this.warned = this.turnDeadline; this.sfx('turn'); }
+      this.requestRender();
+    }
+    if (!this.online && this.match && Date.now() - this.humanAt > IDLE_END_MS) this.endIdleGame();
+  }
+
+  /** Seconds left on the current player's clock (online), or null when no clock is running. */
+  turnLeft() {
+    const g = this.game;
+    if (!this.online || !this.turnDeadline || !g || g.over || this.dealing) return null;
+    return Math.min(TURN_SECONDS, Math.max(0, Math.ceil((this.turnDeadline - Date.now()) / 1000)));
+  }
+
+  /** Nobody touched this game against bots for 30 minutes: end it and show the New game menu. */
+  endIdleGame() {
+    clearTimeout(this.pendingBot);
+    this.pendingBot = null;
+    this.token += 1;
+    this.animating = this.shuffling = this.dealing = false;
+    this.flight = this.shuffleAnim = null;
+    this.match = this.game = null;
+    this.hidden = new Set();
+    store.set('game', null);
+    document.getElementById('lobby').hidden = true;
+    this.setup.open(null, IDLE_NOTICE);
+    this.requestRender();
+  }
+
   startGame({ players, jokers, mode, callLimit }) {
+    this.active();
     this.settings = { players, jokers, mode, callLimit };
     store.set('settings', this.settings);
     this.match = new Match({ numPlayers: players, jokers, mode, rng: new Rng(), callLimit });
@@ -519,6 +582,7 @@ class App {
   }
 
   startRound() {
+    this.active();
     const match = this.match;
     if (!match || match.over || (match.game && !match.game.over)) return;
     clearTimeout(this.pendingBot);
@@ -710,6 +774,7 @@ class App {
 
   throwCard(card, { alone = false, joker = null } = {}) {
     if (!this.myTurn(THROW) || !this.game.hands[HUMAN].includes(card)) return;
+    this.active();
     if (alone) joker = null;
     if (this.online) { this.sendMove({ type: 'throw', card, alone, joker }); return; }
     const hand = this.game.hands[HUMAN];
@@ -753,6 +818,7 @@ class App {
   onPick(fromFloor, card = null) {
     const game = this.game;
     if (!this.myTurn(PICK) || (fromFloor && !game.pickables.length)) return;
+    this.active();
     card = card ?? (fromFloor ? game.pickable : null);
     if (fromFloor && !game.pickables.includes(card)) return;
     if (this.online) { this.sendMove({ type: 'pick', fromFloor, card }); return; }
@@ -769,6 +835,7 @@ class App {
 
   onCall() {
     if (this.game && !this.animating && this.game.canCall(HUMAN)) {
+      this.active();
       if (this.online) { if (this.myTurn()) this.sendMove({ type: 'call' }); return; }
       this.game.call(HUMAN);
       this.endRound();
@@ -777,6 +844,7 @@ class App {
 
   onPlayOn() {
     if (this.myTurn(OPENING)) {
+      this.active();
       if (this.online) { this.sendMove({ type: 'pass' }); return; }
       this.game.passOpening(HUMAN);
       this.scheduleBots();
@@ -944,9 +1012,16 @@ class App {
     this.text(card.slice(-1), x + w * 0.1, y + h * 0.2, { size: Math.round(h * 0.4), color, family: CARD_FONT });
   }
 
-  drawAvatar(x, y, initials, color, active, winner, r = 20) {
+  drawAvatar(x, y, initials, color, active, winner, r = 20, clock = null) {
     r = u(r);
     const c = this.ctx;
+    if (clock !== null) {
+      // the turn clock: a ring that drains as the 30 seconds run out (red for the last 10)
+      c.beginPath(); c.arc(x, y, r + u(7), 0, Math.PI * 2); c.strokeStyle = 'rgba(6, 11, 20, 0.7)'; c.lineWidth = u(5); c.stroke();
+      c.beginPath(); c.arc(x, y, r + u(7), -Math.PI / 2, -Math.PI / 2 + (Math.PI * 2 * clock) / TURN_SECONDS);
+      c.strokeStyle = clock <= 10 ? RED : GOLD; c.lineWidth = u(5); c.lineCap = 'round'; c.stroke(); c.lineCap = 'butt';
+      active = false;   // the ring replaces the glow
+    }
     if (active || winner) {
       const glow = winner ? WINNER : GOLD;
       for (const [k, t] of [[10, 0.8], [6, 0.6], [3, 0.3]]) {
@@ -1105,6 +1180,7 @@ class App {
     const isTurn = !result && !this.dealing && game.currentPlayer === name;
     const isWinner = !!(result && result.winners.includes(name));
     const size = result ? MID : SMALL;
+    const clock = isTurn ? this.turnLeft() : null;
     hand.forEach((card, k) => {
       if (this.hidden.has(card)) return;
       const [px, py] = this.botCardPos(index, k, hand.length, !!result);
@@ -1113,15 +1189,16 @@ class App {
     const color = AVATAR_COLORS[(index - 1) % AVATAR_COLORS.length];
     if (y < 140) {
       const half = ((result ? 26 : 16) * (hand.length - 1)) / 2 + size[0] / 2;
-      this.drawAvatar(x - half - u(30), y, initials(name), color, isTurn, isWinner);
+      this.drawAvatar(x - half - u(30), y, initials(name), color, isTurn, isWinner, 20, clock);
     } else {
-      this.drawAvatar(x, y - u(result ? 62 : 46), initials(name), color, isTurn, isWinner);
+      this.drawAvatar(x, y - u(result ? 62 : 46), initials(name), color, isTurn, isWinner, 20, clock);
     }
     const below = y + u(result ? 46 : 32);
     this.text(name + (result && result.caller === name ? '  · called' : ''), x, below, { size: 13, bold: true, color: isTurn || isWinner ? GOLD : TEXT });
     const away = this.online && this.isAway(name);
     if (result) this.text(this.resultNote(name), x, below + u(18), { size: 12 });
     else if (away) this.text(isTurn ? 'away · a bot is playing…' : 'away · a bot plays for them', x, below + u(17), { size: 11, color: OUT_RED });
+    else if (isTurn && clock !== null) this.text(`${clock}s left`, x, below + u(17), { size: 11, bold: clock <= 10, color: clock <= 10 ? OUT_RED : MUTED });
     else if (isTurn) this.text('thinking…', x, below + u(17), { size: 11, color: MUTED });
   }
 
@@ -1199,7 +1276,7 @@ class App {
     const isWinner = !!(result && result.winners.includes(HUMAN));
     if (PORTRAIT) {
       const y = HAND_Y - 92;
-      this.drawAvatar(36, y, 'You', isTurn ? GOLD : '#d8cfb8', isTurn, isWinner, 18);
+      this.drawAvatar(36, y, 'You', isTurn ? GOLD : '#d8cfb8', isTurn, isWinner, 18, isTurn ? this.turnLeft() : null);
       const total = hand.filter((card) => !this.hidden.has(card)).reduce((s2, card) => s2 + cardValue(card), 0);
       this.text(result ? this.resultNote(HUMAN) : `total ${total}`, 66, y, { size: 13, bold: true, color: total <= game.limitNow() ? GOLD : TEXT, align: 'left' });
       const bits = [];
@@ -1210,7 +1287,7 @@ class App {
     }
     const [firstX] = this.handPos(0, Math.max(hand.length, 1));
     const lx = Math.min(firstX - BIG[0] / 2 - u(70), CX - 300);
-    this.drawAvatar(lx, HAND_Y - u(38), 'You', isTurn ? GOLD : '#d8cfb8', isTurn, isWinner, 24);
+    this.drawAvatar(lx, HAND_Y - u(38), 'You', isTurn ? GOLD : '#d8cfb8', isTurn, isWinner, 24, isTurn ? this.turnLeft() : null);
     const total = hand.filter((card) => !this.hidden.has(card)).reduce((s, card) => s + cardValue(card), 0);
     this.text(result ? this.resultNote(HUMAN) : `total ${total}`, lx, HAND_Y + u(2),
       { size: 13, bold: true, color: total <= game.limitNow() ? GOLD : TEXT });
@@ -1353,7 +1430,9 @@ class App {
     if (this.myTurn(OPENING)) {
       right -= this.drawButton('Play on', right + 6, BAR_Y, { anchor: 'right', onClick: () => { this.sfx('click'); this.onPlayOn(); } }) + 8;
     }
-    const status = this.statusText(), now = performance.now();
+    let status = this.statusText();
+    const now = performance.now(), secs = this.myTurn() ? this.turnLeft() : null;
+    if (status && secs !== null) status = `${secs}s left · ${status}`;   // your turn's clock (online)
     if (status !== this.lastStatus) { this.lastStatus = status; this.statusAt = now; }
     if (status) {
       const { alpha, lift } = this.fadeState(now, this.statusAt, STATUS_MS);
@@ -1505,19 +1584,22 @@ class SetupDialog {
     this.el.querySelector('#cancel').hidden = !this.app.game;
   }
 
-  showError(message) {
+  /** A problem (red), or with `notice` a plain announcement. */
+  showError(message, notice = false) {
     this.errorEl.textContent = message || '';
     this.errorEl.hidden = !message;
+    this.errorEl.classList.toggle('note', notice);
   }
 
-  open(message = null) {
+  /** `message`: an online problem (opens Friends online, Join a game); `notice`: an announcement. */
+  open(message = null, notice = null) {
     const s = this.app.settings;
     this.values = {
       opponents: s.opponents ?? BOTS, mode: s.mode, players: s.players, jokers: s.jokers, callLimit: s.callLimit,
     };
     if (message) { this.values.opponents = FRIENDS; this.tab = JOIN; }
     this.nameInput.value = store.get('name', '');
-    this.showError(message);
+    this.showError(message || notice, !message && !!notice);
     this.paint();
     this.el.hidden = false;
     (this.online && this.tab === JOIN ? this.codeInput : this.el.querySelector('#deal')).focus();
