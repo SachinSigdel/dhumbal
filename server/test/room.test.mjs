@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { HUMAN, OPENING, PICK, THROW, loadMatch } from '../../extension/js/game.js';
 import { Rng } from '../../extension/js/cards.js';
-import { GRACE_MS, Room, validSettings, isValidCode, newCode } from '../src/room.js';
+import { GRACE_MS, INACTIVE_MS, TURN_MS, Room, validSettings, isValidCode, newCode } from '../src/room.js';
 
 // a fake clock, so grace periods and bot timers can be fast-forwarded
 let clock = 1_000_000;
@@ -275,6 +275,67 @@ test('the host keeps the table while their own connection is on its way', () => 
   assert.equal(room.data.hostId, ids[0]);
   room.connect(ids[0]);
   assert.equal(room.data.hostId, ids[0]);
+});
+
+test('turn timer: an idle player gets a safe move made for them after 30 s', () => {
+  let timeouts = 0, calls = 0;
+  for (let seed = 0; seed < 30; seed++) {
+    const room = lobby(validSettings({ players: 3, jokers: 1, mode: 'quick', callLimit: 15 }));
+    room.handle(ids[0], { type: 'start' });
+    const deal = drain(room).find((o) => o.msg.type === 'event');
+    assert.ok(deal.msg.timer > TURN_MS && deal.msg.timer <= TURN_MS + 6000, 'the deal message carries the clock');
+    // nobody moves: every turn times out, the round still finishes
+    let guard = 0;
+    while (!room.match.game.over && guard++ < 2000) {
+      const before = room.match.game.currentPlayer;
+      assert.ok(room.data.turnAt, 'a clock is running for the player on turn');
+      clock = room.data.turnAt; room.tick(clock);
+      if (room.closed) break;                     // a long idle round: the table closes after 30 minutes
+      const out = drain(room);
+      const ev = out.find((o) => o.msg.type === 'event')?.msg.event;
+      assert.ok(ev?.timedOut, 'the move is marked as timed out');
+      if (ev.kind === 'call' || ev.showdown) calls += 1;
+      timeouts += 1;
+      if (!room.match.game.over) assert.notEqual(room.match.game.currentPlayer, before, 'the turn moved on');
+    }
+    assert.ok(room.match.game.over || guard < 2000);
+  }
+  assert.equal(calls, 0, 'a timed-out player never has a showdown called for them');
+  assert.ok(timeouts > 0);
+});
+
+test('turn timer: a throw keeps the same clock; the next player gets a fresh one', () => {
+  const room = lobby(validSettings({ players: 2, jokers: 1, mode: 'quick', callLimit: 5 }));
+  room.handle(ids[0], { type: 'start' });
+  drain(room);
+  const g = room.match.game;
+  if (g.phase === 'opening') { room.handle(room.memberBySeat(g.currentPlayer).id, { type: 'pass' }); drain(room); }
+  if (g.phase === 'opening') { room.handle(room.memberBySeat(g.currentPlayer).id, { type: 'pass' }); drain(room); }
+  const mover = room.memberBySeat(g.currentPlayer), deadline = room.data.turnAt;
+  clock += 5000;
+  room.handle(mover.id, { type: 'throw', card: g.hands[mover.seat][0], alone: true });
+  assert.equal(room.data.turnAt, deadline, 'throwing does not reset the clock');
+  clock += 5000;
+  room.handle(mover.id, { type: 'pick', fromFloor: false });
+  assert.ok(room.data.turnAt > deadline, 'the next player starts a fresh 30 s');
+  assert.ok(Math.abs(drain(room).pop().msg.timer - (room.data.turnAt - clock)) < 5);
+});
+
+test('a table where nobody plays for 30 minutes closes', () => {
+  const room = lobby(validSettings({ players: 2, jokers: 1, mode: 'quick', callLimit: 5 }));
+  later(room, INACTIVE_MS - 1000);
+  assert.equal(room.closed, false);
+  room.handle(ids[0], { type: 'start' });        // a move counts as activity
+  drain(room);
+  // the stand-in bots and timed-out turns don't count: with nobody touching anything it still closes
+  let guard = 0;
+  while (!room.closed && guard++ < 5000) { clock = room.nextWake(); room.tick(clock); drain(room); if (room.match?.game?.over && !room.match.over) room.handle(room.data.hostId, { type: 'next' }); }
+  assert.ok(room.closed);
+  assert.equal(room.nextWake(), room.data.activeAt + INACTIVE_MS);
+  const r2 = lobby(validSettings({ players: 2, jokers: 1, mode: 'quick', callLimit: 5 }));
+  later(r2, INACTIVE_MS + 1);
+  assert.ok(r2.closed);
+  assert.ok(drain(r2).every((o) => o.msg.type === 'closed' || o.msg.type === 'room'));
 });
 
 test('play again returns everyone to the lobby', () => {

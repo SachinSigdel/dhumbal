@@ -84,11 +84,12 @@ export class OnlineClient {
       if (e.data === 'pong') return;
       let msg;
       try { msg = JSON.parse(e.data); } catch { return; }
-      if (msg.type === 'error' && msg.fatal) {
+      if ((msg.type === 'error' && msg.fatal) || msg.type === 'closed') {
         this.forget();
-        this.handlers.onFatal?.(msg.message);
+        this.handlers.onFatal?.(msg.message, msg.type === 'closed');
         return;
       }
+      if (msg.timer != null) msg.deadline = Date.now() + msg.timer;   // the turn clock, on our own clock
       this.handlers.onMessage(msg);
     };
     ws.onclose = () => this.dropped(ws);
