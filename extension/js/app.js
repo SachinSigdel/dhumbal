@@ -7,7 +7,7 @@ import {
 } from './cards.js';
 import {
   CALL_LIMITS, CAUGHT_PENALTY, DEFAULT_CALL_LIMIT, HUMAN, MAX_PLAYERS, MIN_PLAYERS, Match, OPENING,
-  OPENING_CALL_LIMIT, PICK, QUICK, RACE, RACE_LIMIT, SALAMI_BONUS, THROW, loadMatch, saveMatch,
+  OPENING_CALL_LIMIT, PICK, QUICK, RACE, RACE_LIMIT, SALAMI_BONUS, THROW, chooseBotThrow, loadMatch, saveMatch,
 } from './game.js';
 import { OnlineClient } from './online.js';
 import { Sounds } from './sound.js';
@@ -541,6 +541,7 @@ class App {
 
   /** Four times a second: the online turn clock, and the idle end for games against bots. */
   clockTick() {
+    if (!this.online) this.localClock();
     const left = this.turnLeft();
     if (left !== null) {
       // a gentle chime when your own clock is down to 10 seconds
@@ -550,10 +551,58 @@ class App {
     if (!this.online && this.match && Date.now() - this.humanAt > IDLE_END_MS) this.endIdleGame();
   }
 
-  /** Seconds left on the current player's clock (online), or null when no clock is running. */
+  /** Against bots: your turn gets the same 30 seconds as online. The clock starts when your turn
+   *  does (throwing keeps it running), stops while the New game dialog covers the table, and starts
+   *  afresh when the game is reopened. When it runs out a safe move is made for you. */
+  localClock() {
+    const g = this.game;
+    const covered = !document.getElementById('setup').hidden;
+    if (!g || g.over || this.dealing || covered || g.currentPlayer !== HUMAN) {
+      this.turnDeadline = this.turnKey = null;
+      return;
+    }
+    // one key per turn: the same while you throw and then pick, new for the next turn
+    const key = g.phase === OPENING ? `o${g.openingOffered}` : `t${g.turns}`;
+    if (key !== this.turnKey) { this.turnKey = key; this.turnDeadline = Date.now() + TURN_SECONDS * 1000; }
+    if (Date.now() >= this.turnDeadline && this.myTurn()) this.timeUp();
+  }
+
+  /** Time's up on your turn against the bots: play on without Salami, or throw and draw for you
+   *  (never a showdown). Doesn't count as you being active. */
+  timeUp() {
+    const g = this.game;
+    this.turnDeadline = null;
+    if (g.phase === OPENING) {
+      g.passOpening(HUMAN);
+      this.toast("Time's up: you played on without calling Salami");
+      this.scheduleBots();
+      return;
+    }
+    const pickForYou = (thrown) => {
+      const prev = g.previousPlayer(HUMAN), shown = this.shownThrow(prev);
+      const result = g.botPick(HUMAN, thrown ?? g.lastThrow[HUMAN]);
+      const origin = result.fromFloor
+        ? this.discardPos(this.seatOf(prev), Math.max(0, shown.indexOf(result.card)), shown.length) : this.deckPos();
+      const took = result.fromFloor ? `took ${cardText(result.card)} from the floor` : 'drew from the deck';
+      this.toast(thrown ? `Time's up: a card was played for you (${describe(thrown)}) and you ${took}` : `Time's up: you ${took}`);
+      const after = result.roundOver ? () => this.endRound() : () => this.scheduleBots();
+      if (result.card === null) after(); else this.flyPick(HUMAN, result, origin, true, after);
+    };
+    if (g.phase === PICK) { pickForYou(null); return; }
+    const hand = g.hands[HUMAN];
+    const before = Object.fromEntries(hand.map((c, k) => [c, this.handPos(k, hand.length)]));
+    const choice = chooseBotThrow(hand, g.floorUnlocked.has(HUMAN));
+    const thrown = g.throw(HUMAN, choice.card, { alone: choice.alone, joker: choice.joker });
+    this.save();
+    this.flyThrow(HUMAN, thrown, before, () => pickForYou(thrown));
+  }
+
+  /** Seconds left on the current turn's clock, or null when no clock is running. (Online the
+   *  server keeps it for every player; against bots only your own turns have one.) */
   turnLeft() {
     const g = this.game;
-    if (!this.online || !this.turnDeadline || !g || g.over || this.dealing) return null;
+    if (!this.turnDeadline || !g || g.over || this.dealing) return null;
+    if (!this.online && g.currentPlayer !== HUMAN) return null;
     return Math.min(TURN_SECONDS, Math.max(0, Math.ceil((this.turnDeadline - Date.now()) / 1000)));
   }
 

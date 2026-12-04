@@ -132,7 +132,7 @@ The GUI needs tkinter. On macOS with Homebrew Python: `brew install python-tk@3.
 same rules and bots, plus a real-looking deck (Byron Knoll's public-domain card art, see
 `extension/cards/CREDITS.txt`), a navy/burgundy/gold table, animations and sounds. It opens
 as a pop-up from the toolbar (like a wallet extension). Chrome closes pop-ups when you click
-away, so the game saves itself and resumes where you left off (a game against bots that nobody touches for 30 minutes ends, and the New game menu shows instead). **Open in side panel** moves
+away, so the game saves itself and resumes where you left off (a game against bots that nobody touches for 30 minutes ends, and the New game menu shows instead). Against bots your turns have the same 30-second clock as online play: when it runs out a safe move is made for you, and it pauses while the New game dialog is open. **Open in side panel** moves
 the game into Chrome's side panel (a tall layout), which stays open while you browse. Brave
 doesn't show extension side panels, so there the button reads **Open in a window** and opens a
 big Dhumbal window instead (about 1280 wide, with the full table; also used if the side panel ever fails). The pop-up, panel and
